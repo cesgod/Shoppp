@@ -1,0 +1,258 @@
+# Winning Product System
+
+A product research and launch system for a Shopify dropshipping store fulfilled
+through CJdropshipping.
+
+It discovers candidate products from CJ's catalog, scores them against demand,
+economics, fulfilment and competition, explains the score, and turns a chosen
+product into a professionally written Shopify listing with its CJ fulfilment
+mapping intact.
+
+```
+Find winning products → Analyze → Add to Shopify → Connect CJ
+```
+
+---
+
+## The one rule that shapes everything
+
+**The system never invents a number.**
+
+When a data source cannot supply a metric, that metric is recorded as
+*unavailable*, its scoring component is dropped, and the remaining weights are
+redistributed. It is never scored as zero, and never filled with a plausible
+default. "Unknown" and "bad" are different claims, and conflating them buries
+well-sourced products beneath ones with no data at all.
+
+The consequences run through the whole codebase:
+
+- A missing shipping quote is shown as *"Unavailable — no CJ freight quote"* in
+  the profit breakdown, not as `$0.00`.
+- A failed CJ stock lookup never unpublishes a product. Only an affirmative zero
+  from CJ does.
+- Score cards display a dashed rail for unmeasured components, not an empty bar.
+- The AI is asked to *assess supplied facts*, never to supply facts. Its prompts
+  forbid invented specifications, testimonials, review counts and certifications.
+
+---
+
+## Architecture
+
+```
+src/
+  lib/
+    env.ts               Credential loading; every integration reports its own status
+    errors.ts            Error taxonomy (not-configured vs. genuine failure)
+    http.ts              Retry, token-bucket rate limiting, DB-backed response cache
+    logger.ts            Structured logging with credential redaction
+    db.ts                Prisma client (driver adapter)
+    database-url.ts      Makes CLI and runtime resolve the same SQLite file
+    enums.ts             Product lifecycle states and legal transitions
+    settings.ts          Persisted economics assumptions
+    queries.ts           Read models for the dashboard
+
+    cj/                  CJdropshipping API v2 client
+      endpoints.ts       Endpoint paths, rate limits, cache TTLs
+      types.ts           Zod schemas normalising CJ's loose JSON
+      client.ts          Auth lifecycle, search, detail, inventory, freight, connect
+
+    shopify/             Shopify Admin GraphQL (no REST)
+      client.ts          Cost-aware throttling from throttleStatus
+      products.ts        productSet-based creation, prices, shop context
+      inventory.ts       Stock activation and absolute quantity sync
+      collections.ts     Idempotent collection lookup/creation
+
+    scoring/engine.ts    Transparent weighted scorer with availability reweighting
+    economics/calculator.ts  Profit, break-even, max CPA — all assumptions visible
+    signals/             Pluggable market-signal providers
+    ai/analyst.ts        Product analysis and listing generation
+
+    pipeline/
+      discovery.ts       Search → hydrate → signals → economics → score → persist
+      import.ts          Listing → Shopify draft → mapping → CJ connect → stock
+      sync.ts            Inventory protection, price drift, momentum loss
+      lifecycle.ts       Status transitions and the audit trail
+
+  app/                   Next.js App Router (dashboard, catalog, detail, settings)
+  components/            Score indicators, product cards, charts, forms
+scripts/                 doctor, run-discovery, run-sync
+```
+
+**Stack:** Next.js 16 (App Router) · TypeScript · Prisma 7 · SQLite (Postgres-ready) · Recharts · Zod
+
+---
+
+## Getting started
+
+```bash
+npm install
+cp .env.example .env      # then fill in credentials
+npm run db:push           # create the database
+npm run doctor            # verify every integration with a real call
+npm run dev
+```
+
+`npm run doctor` is the fastest way to find a configuration problem: it makes a
+live call per integration rather than only checking that a variable is set.
+
+### Required credentials
+
+| Variable | Where to get it | Without it |
+|---|---|---|
+| `CJ_EMAIL`, `CJ_API_KEY` | [developers.cjdropshipping.com](https://developers.cjdropshipping.com) → API key (**not** your password) | No discovery, cost, stock or fulfilment |
+| `SHOPIFY_SHOP_DOMAIN`, `SHOPIFY_ADMIN_TOKEN` | Shopify admin → Settings → Apps → Develop apps → Admin API token (`shpat_…`) | Cannot create or sync products |
+| `ANTHROPIC_API_KEY` | [console.anthropic.com](https://console.anthropic.com) | No written analysis or listing copy; **numeric scoring still works** |
+| `TRENDS_PROVIDER` + key | SerpApi or DataForSEO | Demand and trend components excluded and shown as unavailable |
+| `JOB_SECRET` | Any random string | `/api/jobs/*` refuses all requests |
+
+Required Shopify scopes: `write_products`, `read_products`, `write_inventory`,
+`read_inventory`, `read_locations`.
+
+The system runs with any subset of these. Unconfigured integrations are reported
+on the dashboard and in Settings, with the exact variables that would enable them.
+
+### Deploying on PostgreSQL
+
+1. `provider = "postgresql"` in `prisma/schema.prisma`
+2. Swap `@prisma/adapter-better-sqlite3` for `@prisma/adapter-pg` in `src/lib/db.ts`
+3. Point `DATABASE_URL` at the server, then `npm run db:push`
+
+No model definitions change — the schema stays on the intersection of both engines.
+
+---
+
+## How the Winning Score works
+
+A transparent weighted model over nine components. Every component returns the
+inputs it used and a sentence explaining its value, both stored with the score.
+
+| Component | Weight | A high score means |
+|---|---|---|
+| Margin | 20% | More profit survives landed cost, fees and advertising |
+| Demand | 15% | More measured search or category interest |
+| Availability | 12% | Deeper, more reliable supplier stock |
+| Shipping | 12% | Cheaper and faster delivery |
+| Competition | 11% | Fewer established sellers |
+| Trend | 10% | Interest growing rather than fading |
+| Product appeal | 9% | Stronger impulse-buy and problem-solving characteristics |
+| Saturation | 6% | Less worked-over by other dropshippers |
+| Risk | 5% | Fewer fragility, delivery and acquisition concerns |
+
+**Hard caps** encode the principle that fulfilment reality beats popularity:
+
+| Condition | Score capped at |
+|---|---|
+| Negative net margin | 25 |
+| Net margin below your floor | 55 |
+| Zero supplier stock | 20 |
+| Fewer than 20 units | 60 |
+| Delivery beyond 30 days | 60 |
+
+A viral product that cannot be shipped profitably does not rank. That behaviour
+is pinned by tests in `src/lib/scoring/engine.test.ts`.
+
+Each score also stores **data coverage** — the share of total weight backed by
+real observations — surfaced as LOW/MEDIUM/HIGH confidence. A 90 built on two
+signals is visibly weaker than a 75 built on nine.
+
+### Why a scoring model and not ML
+
+There is no sales history to train on. A model fitted to nothing would be
+guessing with extra steps, and its guesses would be unexplainable. The schema is
+built so this changes later: `ProductScore`, `MarketSignal`, `TrendPoint`,
+`PriceHistory` and `InventoryHistory` are append-only time series, and
+`OutcomeMetric` records realised units, revenue and profit against the score that
+was predicted at the time. Once enough rows accumulate, prediction and outcome
+can be compared directly and the heuristic replaced — `scorerVersion` on every
+row keeps old scores interpretable after the formula changes.
+
+---
+
+## The import pipeline
+
+Ordering is load-bearing:
+
+1. Generate listing content (or fall back to cleaned supplier text)
+2. Create the Shopify product **as a draft**
+3. Write the variant mapping **locally**
+4. Ask CJ to bind its variants to the Shopify variants
+5. Sync stock from CJ
+6. Publish — only if steps 4 and 5 both succeeded
+
+Step 3 precedes step 4 deliberately. The local `VariantMapping` is what makes an
+order fulfillable; if CJ's binding call fails we still know which supplier
+variant backs which Shopify variant, and the connection can be retried without
+recreating anything. The reverse order risks a live listing with no recoverable
+link to its supplier.
+
+Nothing reaches `ACTIVE` without a CJ connection and a successful stock sync.
+
+---
+
+## Inventory protection
+
+`npm run job:sync` mirrors CJ stock into Shopify. The critical distinction:
+
+- CJ **reports zero** → product is unpublished, flagged, and moved to `OUT_OF_STOCK`
+- CJ **does not answer** → Shopify quantities are left untouched and the product
+  is flagged for review
+
+Treating an outage as zero stock would pull healthy products off sale every time
+CJ hiccups.
+
+---
+
+## Scheduled research
+
+```bash
+curl -X POST https://your-app/api/jobs/daily \
+  -H "Authorization: Bearer $JOB_SECRET" \
+  -H "Content-Type: application/json" \
+  -d '{"keywords": ["posture corrector", "led strip light"]}'
+```
+
+Syncs live products first, then runs discovery, then purges expired cache. With
+no keywords supplied it reuses the terms from recent successful runs.
+
+Cost control is built in: responses are cached with per-endpoint TTLs (15 minutes
+for stock, 12 hours for product detail, 7 days for categories), products analysed
+in the last 20 hours are skipped, and AI analysis only runs for candidates that
+clear the score threshold. Every run records its API-call and cache-hit counts,
+visible on the Research runs page.
+
+---
+
+## Commands
+
+```bash
+npm run dev              # development server
+npm run build            # production build
+npm run doctor           # verify configuration with live calls
+npm test                 # unit tests
+npm run db:push          # apply schema
+npm run db:studio        # browse data
+npm run job:discover -- "keyword one" "keyword two"
+npm run job:sync -- --prices
+```
+
+---
+
+## What is verified, and what is not
+
+**Verified against the live Shopify store:** the `productSet` mutation this
+system sends creates a product with variants, SKUs, per-variant unit costs, SEO
+fields, tags, metafields and `DENY` inventory policy; `inventoryActivate` and
+`inventorySetQuantities` set stock levels. Every GraphQL document was validated
+against the Admin schema, and the test product was deleted afterwards.
+
+**Not yet exercised against a live CJ account:** the CJ client is written to the
+documented API v2 contract, but no request has been made with real credentials.
+Run `npm run doctor` once `CJ_EMAIL` and `CJ_API_KEY` are set — it reports which
+endpoints answer. CJ revises its API surface without versioning the base path, so
+every endpoint is overridable via `CJ_EP_*` environment variables
+(see `src/lib/cj/endpoints.ts`) if one has moved.
+
+**Estimates are estimates.** Profit figures depend on assumptions you set in
+Settings — in particular the advertising allowance, which is a planning figure
+and not a measured cost per acquisition. Scores rank opportunities to *test*;
+they do not predict sales.

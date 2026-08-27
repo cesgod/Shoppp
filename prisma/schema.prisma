@@ -1,0 +1,634 @@
+// Winning Product System — data model
+//
+// Design notes:
+//  * Every externally-sourced metric is stored alongside its provider and a
+//    confidence value. A metric that a provider could not supply is simply
+//    absent — we never write a placeholder number that could later be mistaken
+//    for a real observation.
+//  * History tables (TrendPoint, PriceHistory, InventoryHistory, ProductScore)
+//    are append-only time series. They exist so that, once enough observations
+//    accumulate, the heuristic scorer can be replaced by a model trained on
+//    real outcomes (see OutcomeMetric).
+//  * SQLite for local development, PostgreSQL for deployment. Keep the schema
+//    on the intersection of both: no native enums, no array columns, no JSONB.
+//    Enum-like columns are validated in TypeScript (src/lib/enums.ts) and JSON
+//    payloads are stored as TEXT.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+// Prisma 7 takes the connection URL from prisma.config.ts (for migrations) and
+// from the driver adapter passed to PrismaClient (at runtime), not from here.
+// Switching to PostgreSQL for deployment means changing this provider and
+// swapping the adapter in src/lib/db.ts; the models below work on either.
+datasource db {
+  provider = "sqlite"
+}
+
+// ---------------------------------------------------------------------------
+// Catalog: the supplier side (CJdropshipping)
+// ---------------------------------------------------------------------------
+
+/// A product as it exists in CJ's catalog. This is raw supplier data: we keep
+/// it close to what the API returned so that re-scoring never requires a refetch.
+model CjProduct {
+  id String @id @default(cuid())
+
+  /// CJ's own identifier (`pid`). Unique — this is the join key back to CJ.
+  cjProductId String  @unique
+  sku         String?
+  name        String
+  nameEn      String?
+  description String?
+
+  categoryId   String?
+  categoryName String?
+
+  /// Supplier/seller identity where CJ exposes it.
+  supplierName String?
+  supplierId   String?
+
+  /// Price range from CJ, in USD. CJ quotes a range across variants.
+  sellPriceMin Float?
+  sellPriceMax Float?
+
+  /// Physical attributes, used for shipping estimates.
+  weightGrams Float?
+  packWeight  Float?
+  material    String?
+
+  /// CJ listing signals, when present.
+  listedNum   Int? // how many sellers listed it
+  addMarkStatus String?
+
+  /// Raw payloads, stored as JSON text for auditability and re-parsing.
+  rawDetail  String? // full CJ product detail response
+  imagesJson String? // JSON array of image URLs
+
+  sourceUrl String?
+
+  firstSeenAt DateTime @default(now())
+  lastFetchedAt DateTime @default(now())
+
+  variants  CjVariant[]
+  products  Product[]
+  freight   FreightQuote[]
+
+  @@index([categoryId])
+  @@index([lastFetchedAt])
+}
+
+/// A purchasable variant of a CJ product. The (cjVariantId) is what CJ's
+/// product-connection endpoint binds to a platform variant.
+model CjVariant {
+  id String @id @default(cuid())
+
+  cjProduct   CjProduct @relation(fields: [cjProductId], references: [id], onDelete: Cascade)
+  cjProductId String
+
+  /// CJ's variant identifier (`vid`). Unique across CJ.
+  cjVariantId String  @unique
+  variantSku  String?
+  variantName String?
+
+  /// Option values, e.g. {"Color":"Black","Size":"M"} as JSON text.
+  optionsJson String?
+
+  /// Supplier cost in USD.
+  cost Float?
+
+  weightGrams Float?
+  imageUrl    String?
+
+  /// Last observed sellable quantity across CJ warehouses.
+  inventoryQty Int?
+  inventoryCheckedAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  mappings         VariantMapping[]
+  inventoryHistory InventoryHistory[]
+  priceHistory     PriceHistory[]
+
+  @@index([cjProductId])
+  @@index([variantSku])
+}
+
+/// A shipping quote for a CJ product to a destination country. Cached because
+/// freight calculation is one of CJ's more expensive endpoints.
+model FreightQuote {
+  id String @id @default(cuid())
+
+  cjProduct   CjProduct @relation(fields: [cjProductId], references: [id], onDelete: Cascade)
+  cjProductId String
+
+  destCountryCode String
+  /// CJ warehouse the quote ships from, when specified.
+  startCountryCode String?
+
+  logisticName String?
+  /// Shipping cost in USD.
+  price Float?
+  /// Delivery window in days, as quoted.
+  minDays Int?
+  maxDays Int?
+
+  /// True when this is the cheapest option CJ returned for the destination.
+  isCheapest Boolean @default(false)
+
+  raw       String?
+  fetchedAt DateTime @default(now())
+
+  @@index([cjProductId, destCountryCode])
+}
+
+// ---------------------------------------------------------------------------
+// Research: the system's own view of a product
+// ---------------------------------------------------------------------------
+
+/// The central research record. One Product per candidate we are evaluating.
+/// It links supplier data (CjProduct), computed scores, market signals, AI
+/// analysis, and — once imported — the Shopify listing.
+model Product {
+  id String @id @default(cuid())
+
+  cjProduct   CjProduct? @relation(fields: [cjProductId], references: [id], onDelete: SetNull)
+  cjProductId String?
+
+  title       String
+  /// Normalised search phrase used when querying market-signal providers.
+  researchKeyword String?
+  category    String?
+  imageUrl    String?
+
+  /// Lifecycle state. Validated against ProductStatus in src/lib/enums.ts.
+  status String @default("DISCOVERED")
+  statusNote String?
+  statusChangedAt DateTime @default(now())
+
+  /// Denormalised copy of the latest ProductScore, for fast list queries and
+  /// index-backed sorting. Always written together with a ProductScore row.
+  latestScore      Float?
+  previousScore    Float?
+  latestScoreAt    DateTime?
+  /// latestScore - previousScore. Negative means losing momentum.
+  scoreDelta       Float?
+
+  /// Economics snapshot from the most recent evaluation, in USD.
+  unitCost         Float?
+  shippingCost     Float?
+  recommendedPrice Float?
+  estimatedProfit  Float?
+  estimatedMargin  Float?
+
+  /// True when every mapped CJ variant reported zero sellable stock.
+  outOfStock Boolean @default(false)
+  /// Set when a sync detects a problem the operator must look at.
+  alert      String?
+
+  discoveredVia String? // e.g. "cj-search:portable blender"
+  notes         String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  scores        ProductScore[]
+  signals       MarketSignal[]
+  trendPoints   TrendPoint[]
+  analyses      AiAnalysis[]
+  shopifyProduct ShopifyProduct?
+  runItems      ResearchRunItem[]
+  events        ProductEvent[]
+  outcomes      OutcomeMetric[]
+
+  @@index([status])
+  @@index([latestScore])
+  @@index([updatedAt])
+  @@index([outOfStock])
+}
+
+/// An append-only score observation. Every field the scorer used is recorded so
+/// a score can be explained and audited long after it was computed.
+model ProductScore {
+  id String @id @default(cuid())
+
+  product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  productId String
+
+  /// Final 0-100 Winning Score.
+  total Float
+
+  // Component subscores, each 0-100. NULL means "no data was available for
+  // this component" — the component was dropped and the remaining weights were
+  // renormalised. NULL is never rendered as a zero.
+  demand      Float?
+  trend       Float?
+  margin      Float?
+  appeal      Float?
+  shipping    Float?
+  availability Float?
+  competition Float?
+  saturation  Float?
+  risk        Float?
+
+  /// Share of total weight backed by real data, 0-1. Low coverage means the
+  /// score rests on few signals and should be read with caution.
+  dataCoverage Float
+
+  /// Human-readable confidence bucket: LOW | MEDIUM | HIGH.
+  confidence String
+
+  /// Full scorer output: per-component weight, raw inputs, provider, and the
+  /// reason each contribution resolved the way it did.
+  breakdownJson String
+
+  /// Identifier of the scoring implementation, so old scores stay interpretable
+  /// after the formula changes.
+  scorerVersion String
+
+  createdAt DateTime @default(now())
+
+  @@index([productId, createdAt])
+  @@index([total])
+}
+
+/// A single observation from a market-signal provider (trend, competition,
+/// reviews, ...). Absence of a row means the signal was unavailable; there is
+/// deliberately no "unknown" sentinel value.
+model MarketSignal {
+  id String @id @default(cuid())
+
+  product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  productId String
+
+  /// Signal kind, e.g. "search_trend", "competition", "social_interest".
+  kind String
+  /// Provider that produced it, e.g. "google-trends", "cj-listed-count".
+  provider String
+
+  /// Normalised 0-100 value.
+  value Float
+  /// Provider-reported confidence, 0-1.
+  confidence Float @default(0.5)
+
+  /// Original units before normalisation, for auditability.
+  rawValue String?
+  unit     String?
+
+  observedAt DateTime @default(now())
+  /// After this instant the observation is considered stale and refetched.
+  expiresAt  DateTime?
+
+  @@index([productId, kind, observedAt])
+  @@unique([productId, kind, provider, observedAt])
+}
+
+/// Time series of interest over time for a product/keyword.
+model TrendPoint {
+  id String @id @default(cuid())
+
+  product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  productId String
+
+  provider String
+  /// The point in time this observation describes.
+  periodStart DateTime
+  /// Normalised interest, 0-100.
+  value Float
+
+  createdAt DateTime @default(now())
+
+  @@index([productId, periodStart])
+  @@unique([productId, provider, periodStart])
+}
+
+/// Supplier cost over time. Feeds margin-erosion detection.
+model PriceHistory {
+  id String @id @default(cuid())
+
+  cjVariant   CjVariant @relation(fields: [cjVariantId], references: [id], onDelete: Cascade)
+  cjVariantId String
+
+  cost      Float
+  currency  String   @default("USD")
+  observedAt DateTime @default(now())
+
+  @@index([cjVariantId, observedAt])
+}
+
+/// Stock level over time. Feeds out-of-stock protection.
+model InventoryHistory {
+  id String @id @default(cuid())
+
+  cjVariant   CjVariant @relation(fields: [cjVariantId], references: [id], onDelete: Cascade)
+  cjVariantId String
+
+  quantity   Int
+  warehouse  String?
+  observedAt DateTime @default(now())
+
+  @@index([cjVariantId, observedAt])
+}
+
+/// A stored AI analysis. Prompt and model are recorded so output can be
+/// reproduced and so stale analyses can be regenerated after a prompt change.
+model AiAnalysis {
+  id String @id @default(cuid())
+
+  product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  productId String
+
+  /// "research" (why this product) or "listing" (Shopify copy).
+  kind String
+
+  model       String
+  promptHash  String
+  /// Structured analysis payload as JSON text; shape depends on `kind`.
+  contentJson String
+
+  inputTokens  Int?
+  outputTokens Int?
+
+  createdAt DateTime @default(now())
+
+  @@index([productId, kind, createdAt])
+}
+
+// ---------------------------------------------------------------------------
+// Storefront: the Shopify side, and the mapping that makes fulfilment possible
+// ---------------------------------------------------------------------------
+
+model ShopifyProduct {
+  id String @id @default(cuid())
+
+  product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  productId String  @unique
+
+  /// Shopify GID, e.g. "gid://shopify/Product/1234567890".
+  shopifyProductId String  @unique
+  handle           String?
+  shopDomain       String
+  status           String  @default("DRAFT") // DRAFT | ACTIVE | ARCHIVED
+
+  title           String
+  descriptionHtml String?
+  seoTitle        String?
+  seoDescription  String?
+  tagsJson        String?
+  productType     String?
+  vendor          String?
+
+  /// Whether CJ has confirmed a product-level connection for fulfilment.
+  cjConnected   Boolean   @default(false)
+  cjConnectedAt DateTime?
+  /// Identifier CJ returns for the connection, when it provides one.
+  cjConnectionId String?
+
+  lastSyncedAt DateTime?
+  syncError    String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  variants ShopifyVariant[]
+
+  @@index([shopDomain])
+  @@index([cjConnected])
+}
+
+model ShopifyVariant {
+  id String @id @default(cuid())
+
+  shopifyProduct   ShopifyProduct @relation(fields: [shopifyProductId], references: [id], onDelete: Cascade)
+  shopifyProductId String
+
+  /// Shopify GID for the variant.
+  shopifyVariantId String  @unique
+  sku              String?
+  title            String?
+  price            Float?
+  compareAtPrice   Float?
+
+  /// Shopify inventory item GID — required to adjust stock levels.
+  inventoryItemId  String?
+  inventoryQty     Int?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  mapping VariantMapping?
+
+  @@index([shopifyProductId])
+  @@index([sku])
+}
+
+/// The fulfilment-critical join: Shopify variant <-> CJ variant.
+///
+/// This table is the reason an order can be fulfilled at all. It is never
+/// deleted when a product is archived — only marked inactive — so that historic
+/// orders remain traceable to the supplier variant that fulfilled them.
+model VariantMapping {
+  id String @id @default(cuid())
+
+  shopifyVariant   ShopifyVariant @relation(fields: [shopifyVariantId], references: [id], onDelete: Cascade)
+  shopifyVariantId String         @unique
+
+  cjVariant   CjVariant @relation(fields: [cjVariantId], references: [id], onDelete: Restrict)
+  cjVariantId String
+
+  /// Denormalised external identifiers. Kept as plain columns so the mapping
+  /// survives even if a local row is rebuilt, and so it can be exported.
+  shopifyProductGid String
+  shopifyVariantGid String
+  cjProductPid      String
+  cjVariantVid      String
+  sku               String
+
+  /// Whether CJ acknowledged the variant-level binding.
+  cjConnected   Boolean   @default(false)
+  cjConnectedAt DateTime?
+
+  active Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([cjVariantId])
+  @@index([cjProductPid])
+  @@unique([shopifyVariantGid, cjVariantVid])
+}
+
+// ---------------------------------------------------------------------------
+// Operations: research runs, audit trail, and future ML labels
+// ---------------------------------------------------------------------------
+
+/// One execution of the discovery/scoring pipeline.
+model ResearchRun {
+  id String @id @default(cuid())
+
+  /// "manual" | "scheduled" | "api"
+  trigger String @default("manual")
+  /// JSON text: keywords, categories, filters used for this run.
+  paramsJson String?
+
+  status String @default("RUNNING") // RUNNING | COMPLETED | FAILED | PARTIAL
+
+  productsDiscovered Int @default(0)
+  productsScored     Int @default(0)
+  productsSkipped    Int @default(0)
+
+  /// Provider call accounting, so API spend stays visible.
+  cjApiCalls    Int @default(0)
+  signalApiCalls Int @default(0)
+  aiApiCalls    Int @default(0)
+  cacheHits     Int @default(0)
+
+  errorsJson String?
+  logJson    String?
+
+  startedAt  DateTime  @default(now())
+  finishedAt DateTime?
+  durationMs Int?
+
+  items ResearchRunItem[]
+
+  @@index([startedAt])
+  @@index([status])
+}
+
+/// Join of a run to the products it touched, with the score at that moment.
+model ResearchRunItem {
+  id String @id @default(cuid())
+
+  run   ResearchRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  runId String
+
+  product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  productId String
+
+  /// "discovered" | "rescored" | "skipped"
+  action String
+  score  Float?
+  note   String?
+
+  createdAt DateTime @default(now())
+
+  @@index([runId])
+  @@unique([runId, productId])
+}
+
+/// Audit trail of everything that happened to a product.
+model ProductEvent {
+  id String @id @default(cuid())
+
+  product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  productId String
+
+  /// e.g. "status_changed", "imported_to_shopify", "cj_connected",
+  /// "inventory_sync", "went_out_of_stock", "score_changed".
+  kind    String
+  message String
+  /// "info" | "warning" | "error"
+  level   String @default("info")
+  dataJson String?
+
+  createdAt DateTime @default(now())
+
+  @@index([productId, createdAt])
+  @@index([kind])
+}
+
+/// Realised outcomes, once a product is live. These are the labels a future
+/// model would train against — the scorer's prediction versus what happened.
+model OutcomeMetric {
+  id String @id @default(cuid())
+
+  product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  productId String
+
+  periodStart DateTime
+  periodEnd   DateTime
+
+  unitsSold     Int   @default(0)
+  revenue       Float @default(0)
+  cogs          Float @default(0)
+  adSpend       Float?
+  netProfit     Float?
+  sessions      Int?
+  conversionRate Float?
+
+  /// The Winning Score at the start of the period, so prediction and outcome
+  /// can be compared directly.
+  scoreAtPeriodStart Float?
+
+  createdAt DateTime @default(now())
+
+  @@index([productId, periodStart])
+  @@unique([productId, periodStart, periodEnd])
+}
+
+/// Operator-configurable assumptions for the profit calculator. A single row
+/// (id = "default") holds the active settings; every assumption is visible and
+/// editable in the UI rather than hidden in code.
+model EconomicsSettings {
+  id String @id @default("default")
+
+  /// Target retail multiple applied to landed cost when recommending a price.
+  targetMarkup Float @default(3.0)
+  /// Payment processing: percentage of order value plus a fixed fee (USD).
+  paymentFeePercent Float @default(2.9)
+  paymentFeeFixed   Float @default(0.30)
+  /// Shopify transaction fee percentage, where the plan applies one.
+  platformFeePercent Float @default(0.0)
+  /// Planning assumption for customer acquisition cost, as a share of price.
+  adCostPercent Float @default(30.0)
+  /// Expected refund/chargeback allowance, as a share of price.
+  refundAllowancePercent Float @default(2.0)
+  /// Destination market used for freight quotes.
+  destinationCountry String @default("US")
+  /// Store currency, for display. Costs are computed in USD.
+  displayCurrency String @default("USD")
+  /// Minimum acceptable net margin; products below this are penalised.
+  minAcceptableMargin Float @default(15.0)
+
+  updatedAt DateTime @updatedAt
+}
+
+/// Generic response cache for outbound provider calls. Keyed by a hash of
+/// (provider, endpoint, params) so repeated research runs stay cheap and stay
+/// inside provider rate limits.
+model ApiCache {
+  id String @id @default(cuid())
+
+  cacheKey String @unique
+  provider String
+  endpoint String?
+
+  payload String
+  hits    Int    @default(0)
+
+  createdAt DateTime @default(now())
+  expiresAt DateTime
+
+  @@index([provider])
+  @@index([expiresAt])
+}
+
+/// Persisted CJ access token. CJ issues long-lived tokens and rate-limits the
+/// auth endpoint aggressively, so the token must survive process restarts
+/// rather than being re-requested on every boot.
+model ProviderToken {
+  id String @id // e.g. "cj"
+
+  accessToken     String
+  refreshToken    String?
+  accessExpiresAt DateTime?
+  refreshExpiresAt DateTime?
+
+  /// Account the token belongs to, so a credential change invalidates it.
+  accountRef String?
+
+  updatedAt DateTime @updatedAt
+}
