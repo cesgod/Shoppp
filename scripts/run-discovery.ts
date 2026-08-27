@@ -6,6 +6,10 @@
  * Useful for cron on a host that cannot reach the HTTP job endpoint.
  */
 
+import { loadEnv } from "./load-env";
+
+loadEnv();
+
 import { runDiscovery } from "../src/lib/pipeline/discovery";
 import { prisma } from "../src/lib/db";
 

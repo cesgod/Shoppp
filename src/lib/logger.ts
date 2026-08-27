@@ -20,8 +20,11 @@ export function redact(value: unknown, depth = 0): unknown {
   if (typeof value === "string") {
     // Redact well-known credential shapes even when they appear in a plain string.
     return value
-      .replace(/shpat_[A-Za-z0-9]+/g, "shpat_[redacted]")
-      .replace(/sk-ant-[A-Za-z0-9_-]+/g, "sk-ant-[redacted]");
+      // Shopify Admin API access token, app secret, and custom-app token.
+      .replace(/shp(at|ss|ca)_[A-Za-z0-9]+/g, (m) => `${m.slice(0, 6)}[redacted]`)
+      .replace(/sk-ant-[A-Za-z0-9_-]+/g, "sk-ant-[redacted]")
+      // CJ composite API key: "CJ1234567@api@<32 hex>".
+      .replace(/\b[A-Za-z0-9]+@api@[A-Za-z0-9]{16,}/g, "[redacted-cj-key]");
   }
   if (typeof value !== "object") return value;
   if (Array.isArray(value)) return value.map((v) => redact(v, depth + 1));

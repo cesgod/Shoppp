@@ -6,6 +6,10 @@
  * credential is the failure mode that actually wastes time.
  */
 
+import { loadEnv } from "./load-env";
+
+loadEnv();
+
 import { integrationStatuses } from "../src/lib/env";
 import { cj } from "../src/lib/cj/client";
 import { shopifyProducts } from "../src/lib/shopify/products";

@@ -62,6 +62,33 @@ function accountRef(email: string): string {
   return email.trim().toLowerCase();
 }
 
+/**
+ * CJ issues API keys in more than one shape.
+ *
+ * A key copied from the newer "API Key & MCP Token" field arrives as a
+ * composite — `<memberId>@api@<key>` — while the classic API-key field yields
+ * the bare 32-character key. CJ's `getAccessToken` endpoint expects one
+ * specific form, and which one is not discoverable without calling it.
+ *
+ * Rather than guess, this returns the credential forms to try in order. The
+ * verbatim value is attempted first (it is what the operator was given), then
+ * the extracted key portion. Whichever authenticates is persisted, so the
+ * fallback costs at most one extra call on first use — and CJ's auth cooldown
+ * means it will not be repeated on every request.
+ */
+export function apiKeyCandidates(apiKey: string): string[] {
+  const raw = apiKey.trim();
+  const forms = [raw];
+
+  // "CJ1234567@api@abcdef..." → "abcdef..."
+  const composite = raw.match(/^[^@\s]+@[^@\s]+@(.+)$/);
+  if (composite && composite[1] && composite[1] !== raw) {
+    forms.push(composite[1]);
+  }
+
+  return forms;
+}
+
 let inFlightAuth: Promise<string> | null = null;
 
 /**
@@ -103,26 +130,47 @@ async function getAccessToken(force = false): Promise<string> {
   if (inFlightAuth) return inFlightAuth;
 
   inFlightAuth = (async () => {
-    log.info("requesting new CJ access token");
-    const raw = await cachedJson<unknown>({
-      provider: "cj",
-      endpoint: "auth",
-      url: `${base}${CJ_ENDPOINTS.getAccessToken}`,
-      method: "POST",
-      body: { email, password: apiKey },
-      cacheTtlMs: 0,
-      // Auth failures are not worth hammering; CJ penalises repeats.
-      retry: { attempts: 2, baseDelayMs: 2_000 },
-    });
+    const candidates = apiKeyCandidates(apiKey);
+    let lastError: unknown;
 
-    const data = unwrap(raw, "auth");
-    const parsed = cjAuthData.safeParse(data);
-    if (!parsed.success) {
-      throw new AuthError("CJdropshipping", "token response did not contain an access token");
+    for (const [index, candidate] of candidates.entries()) {
+      log.info("requesting new CJ access token", {
+        attempt: index + 1,
+        of: candidates.length,
+        form: index === 0 ? "as-supplied" : "extracted-from-composite",
+      });
+
+      try {
+        const raw = await cachedJson<unknown>({
+          provider: "cj",
+          endpoint: "auth",
+          url: `${base}${CJ_ENDPOINTS.getAccessToken}`,
+          method: "POST",
+          body: { email, password: candidate },
+          cacheTtlMs: 0,
+          // Auth failures are not worth hammering; CJ penalises repeats.
+          retry: { attempts: 2, baseDelayMs: 2_000 },
+        });
+
+        const parsed = cjAuthData.safeParse(unwrap(raw, "auth"));
+        if (!parsed.success) {
+          throw new AuthError("CJdropshipping", "token response did not contain an access token");
+        }
+
+        await persistToken(parsed.data, ref);
+        return parsed.data.accessToken;
+      } catch (err) {
+        lastError = err;
+        // Only a rejected credential is worth retrying in another form; a
+        // rate limit or network fault would fail identically either way.
+        if (!(err instanceof AuthError) || index === candidates.length - 1) throw err;
+        log.warn("CJ rejected that key form, trying the extracted key", {
+          error: describeError(err).message,
+        });
+      }
     }
 
-    await persistToken(parsed.data, ref);
-    return parsed.data.accessToken;
+    throw lastError;
   })();
 
   try {

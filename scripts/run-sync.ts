@@ -5,6 +5,10 @@
  *   npm run job:sync -- --prices  # also adjust prices on supplier cost changes
  */
 
+import { loadEnv } from "./load-env";
+
+loadEnv();
+
 import { detectMomentumLoss, runSync } from "../src/lib/pipeline/sync";
 import { prisma } from "../src/lib/db";
 

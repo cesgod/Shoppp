@@ -108,6 +108,29 @@ live call per integration rather than only checking that a variable is set.
 Required Shopify scopes: `write_products`, `read_products`, `write_inventory`,
 `read_inventory`, `read_locations`.
 
+### Getting the right Shopify token
+
+`SHOPIFY_ADMIN_TOKEN` must be an **Admin API access token**, which starts with
+`shpat_`. It is easy to grab the wrong credential, because the same app settings
+page also shows two others:
+
+| Credential | Prefix | What it is | Use it here? |
+|---|---|---|---|
+| Admin API access token | `shpat_` | Direct API access for this one store | **Yes** |
+| API secret key | `shpss_` | App secret for the OAuth handshake | No |
+| API key / Client ID | (plain hex) | Public app identifier for OAuth | No |
+
+The Client ID and secret are only needed if you are building a *public* app that
+performs the OAuth authorization-code exchange against many stores. For a custom
+app on a single store, Shopify hands you the access token directly and no OAuth
+flow is involved.
+
+To get it: Shopify admin → **Settings** → **Apps and sales channels** →
+**Develop apps** → your app → **API credentials**. If the app has not been
+installed yet, click **Install app** first — the Admin API access token only
+appears after installation, and it is revealed **once**. Configure the scopes
+listed above under **Configuration** before installing.
+
 The system runs with any subset of these. Unconfigured integrations are reported
 on the dashboard and in Settings, with the exact variables that would enable them.
 
