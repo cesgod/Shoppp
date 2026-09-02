@@ -87,7 +87,7 @@ scripts/                 doctor, run-discovery, run-sync
 ```bash
 npm install
 cp .env.example .env      # then fill in credentials
-npm run db:push           # create the database
+npm run db:push           # create the database + generate the Prisma client
 npm run db:seed           # optional: demo products, so the UI is not empty
 npm run doctor            # verify every integration with a real call
 npm run dev               # http://localhost:3000
@@ -105,6 +105,27 @@ but their scores are computed by the real engine — including a product capped 
 
 `npm run doctor` is the fastest way to find a configuration problem: it makes a
 live call per integration rather than only checking that a variable is set.
+
+### If something goes wrong on first run
+
+**`Cannot find module '.prisma/client/default'`** — the Prisma client has not
+been generated. `npm install` normally does this via the `postinstall` hook; if
+it was skipped (`--ignore-scripts`, or an interrupted install), run:
+
+```bash
+npm run db:generate
+```
+
+**`better-sqlite3` fails to build on Windows** — npm could not find a prebuilt
+binary for your Node version and tried to compile from source. Either install
+[Node.js LTS](https://nodejs.org) (which has prebuilds) or install the
+[Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)
+with the "Desktop development with C++" workload.
+
+**The database looks empty after `db:seed`** — check that `DATABASE_URL` in
+`.env` matches `.env.example`. The app and the Prisma CLI resolve relative
+SQLite paths against the project root so they always open the same file, but a
+hand-edited absolute path can point elsewhere.
 
 ### Required credentials
 
