@@ -10,6 +10,7 @@ import { createLogger, describeError } from "../logger";
 import { IntegrationNotConfiguredError, NotFoundError, PipelineError } from "../errors";
 import { recordEvent, setStatus } from "./lifecycle";
 import { suggestPrice } from "../economics/calculator";
+import { buildFallbackContent } from "../listing/fallback";
 
 const log = createLogger("pipeline:import");
 
@@ -161,10 +162,23 @@ export async function importToShopify(options: ImportOptions): Promise<ImportRes
     record("Listing content", "skipped", "No AI key configured — using supplier text as a fallback.");
   }
 
-  // Fall back to lightly cleaned supplier data. This is deliberately plain:
-  // better an honest, sparse listing than invented specifications.
-  const fallback = buildFallbackContent(cjProduct.name, cjProduct.description, cjProduct.categoryName);
-  const listing = content ?? fallback;
+  // Fall back to supplier data alone. It builds a real listing — cleaned title,
+  // reported specifications, variant-derived features — while leaving benefits
+  // and FAQ empty, because those would have to be invented.
+  const listing =
+    content ??
+    buildFallbackContent({
+      name: cjProduct.name,
+      description: cjProduct.description,
+      category: cjProduct.categoryName,
+      material: cjProduct.material,
+      weightGrams: cjProduct.weightGrams,
+      sku: cjProduct.sku,
+      variants: variants.map((v) => ({
+        name: v.variantName,
+        options: parseJson<Record<string, string>>(v.optionsJson, {}),
+      })),
+    });
 
   // --- 2. Pricing -----------------------------------------------------------
   const shippingNote = buildShippingNote(product.shippingCost, assumptions.destinationCountry);
@@ -444,35 +458,4 @@ async function mapVariants(
 function buildShippingNote(shippingCost: number | null, destination: string): string | undefined {
   if (shippingCost === null) return undefined;
   return `Shipped to ${destination}. Delivery times vary by destination and are shown at checkout.`;
-}
-
-/**
- * A minimal listing built from supplier data alone, used when AI generation is
- * unavailable. It intentionally contains no specifications, benefits or FAQ:
- * those would have to be invented, and an empty section is better than a false
- * one.
- */
-function buildFallbackContent(name: string, description: string | null, category: string | null): ListingContent {
-  const clean = (description ?? "")
-    .replace(/<[^>]*>/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 600);
-
-  const title = name.replace(/\s+/g, " ").trim().slice(0, 120);
-
-  return {
-    title,
-    hook: clean || title,
-    benefits: [],
-    features: [],
-    specifications: [],
-    faq: [],
-    seoTitle: title.slice(0, 70),
-    seoDescription: (clean || title).slice(0, 160),
-    tags: [category, "new arrival"].filter((t): t is string => Boolean(t)).map((t) => t.toLowerCase()),
-    productType: category ?? "General",
-    collectionSuggestion: category ?? "New Arrivals",
-    imagePrompts: [],
-  };
 }

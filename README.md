@@ -133,7 +133,7 @@ hand-edited absolute path can point elsewhere.
 |---|---|---|
 | `CJ_EMAIL`, `CJ_API_KEY` | [developers.cjdropshipping.com](https://developers.cjdropshipping.com) → API key (**not** your password) | No discovery, cost, stock or fulfilment |
 | `SHOPIFY_SHOP_DOMAIN`, `SHOPIFY_ADMIN_TOKEN` | Shopify admin → Settings → Apps → Develop apps → Admin API token (`shpat_…`) | Cannot create or sync products |
-| `ANTHROPIC_API_KEY` | [console.anthropic.com](https://console.anthropic.com) | No written analysis or listing copy; **numeric scoring still works** |
+| `ANTHROPIC_API_KEY` | [console.anthropic.com](https://console.anthropic.com) | **Optional.** No written analysis; listings fall back to supplier data. Scoring, discovery, import and sync all still work |
 | `TRENDS_PROVIDER` + key | SerpApi or DataForSEO | Demand and trend components excluded and shown as unavailable |
 | `JOB_SECRET` | Any random string | `/api/jobs/*` refuses all requests |
 
@@ -229,6 +229,36 @@ built so this changes later: `ProductScore`, `MarketSignal`, `TrendPoint`,
 was predicted at the time. Once enough rows accumulate, prediction and outcome
 can be compared directly and the heuristic replaced — `scorerVersion` on every
 row keeps old scores interpretable after the formula changes.
+
+---
+
+## Running without an AI key
+
+`ANTHROPIC_API_KEY` is optional. Everything that decides *which* products are
+worth testing works without it, because the scoring engine never calls a model:
+
+| Works without a key | Needs a key |
+|---|---|
+| Product discovery from CJ | The written "why this product" analysis |
+| The full Winning Score and every subscore | Model-estimated impulse-buy, differentiation, market size |
+| Profit, break-even, max ad spend | Generated brand copy, benefits and FAQ |
+| Shopify import, variant mapping, CJ connection | |
+| Inventory sync and out-of-stock protection | |
+
+Without a key, listings are built from supplier data alone: the keyword-stuffed
+title is cleaned up ("2024 New Hot Sale Portable Mini USB Blender Cup Wholesale"
+becomes "Portable Mini USB Blender Cup"), the material, weight and variant
+options CJ reported become real specifications, and tags come from actual
+attributes.
+
+Benefits and FAQ entries stay **empty**, because writing those means making
+claims about the product rather than restating its data. An empty section is
+the honest output; an invented one would be worse than nothing on a live
+storefront. You can write them yourself in Shopify afterwards.
+
+Two of the nine score components — `appeal` and `risk` — lean partly on model
+judgements. Without a key they fall back to the measured inputs they also use
+(price band, supplier reviews, weight, delivery window), so they still score.
 
 ---
 
