@@ -44,7 +44,11 @@ const schema = z.object({
 
   // --- AI analysis ----------------------------------------------------------
   ANTHROPIC_API_KEY: blankAsUndefined(z.string().min(1).optional()),
-  ANTHROPIC_MODEL: withDefault(z.string(), "claude-sonnet-5"),
+  ANTHROPIC_MODEL: withDefault(z.string(), "claude-opus-5"),
+  /// Thinking depth and token spend. Omit to use the model's default (high).
+  ANTHROPIC_EFFORT: blankAsUndefined(z.enum(["low", "medium", "high", "xhigh", "max"]).optional()),
+  /// "input:output" USD per million tokens, overriding the built-in estimate.
+  ANTHROPIC_RATE_OVERRIDE: blankAsUndefined(z.string().regex(/^\d+(\.\d+)?:\d+(\.\d+)?$/).optional()),
 
   // --- Optional market-signal providers -------------------------------------
   // No official free Google Trends API exists; these hook up a third-party

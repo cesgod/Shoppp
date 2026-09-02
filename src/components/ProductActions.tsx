@@ -19,6 +19,8 @@ export function ProductActions({
   outOfStock,
   shopifyAdminUrl,
   cjConnected,
+  aiConfigured,
+  hasAnalysis,
 }: {
   productId: string;
   status: string;
@@ -26,6 +28,8 @@ export function ProductActions({
   outOfStock: boolean;
   shopifyAdminUrl: string | null;
   cjConnected: boolean;
+  aiConfigured: boolean;
+  hasAnalysis: boolean;
 }) {
   const router = useRouter();
   const [busy, setBusy] = useState<string | null>(null);
@@ -52,6 +56,47 @@ export function ProductActions({
       router.refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Import failed.");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function analyze(force: boolean) {
+    setBusy("analyze");
+    setError(null);
+    setSteps(null);
+    try {
+      const response = await fetch(`/api/products/${productId}/analyze`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ force }),
+      });
+      const payload = await response.json();
+
+      if (!response.ok) {
+        setError(payload?.error?.message ?? "Analysis failed.");
+        return;
+      }
+
+      // Report what it cost and whether the score actually moved — a rerun
+      // that changes nothing should look different from one that does.
+      const parts: string[] = [];
+      if (payload.reused) parts.push("Reused the stored analysis (no new API call).");
+      else parts.push(`Analyzed with ${payload.model}.`);
+
+      if (payload.newScore !== null && payload.previousScore !== null && payload.newScore !== payload.previousScore) {
+        const delta = payload.newScore - payload.previousScore;
+        parts.push(`Score ${payload.previousScore} → ${payload.newScore} (${delta > 0 ? "+" : ""}${delta.toFixed(1)}).`);
+      }
+      if (payload.rescoreSkipped) parts.push(payload.rescoreSkipped);
+      if (typeof payload.estimatedCostUsd === "number") {
+        parts.push(`Est. cost $${payload.estimatedCostUsd.toFixed(4)}.`);
+      }
+
+      setSteps([{ step: "AI analysis", status: "ok", detail: parts.join(" ") }]);
+      router.refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Analysis failed.");
     } finally {
       setBusy(null);
     }
@@ -134,6 +179,27 @@ export function ProductActions({
           )}
         </>
       )}
+
+      <button
+        type="button"
+        className="btn"
+        onClick={() => analyze(hasAnalysis)}
+        disabled={busy !== null || !aiConfigured}
+        style={{ width: "100%" }}
+        title={
+          aiConfigured
+            ? hasAnalysis
+              ? "Discard the stored analysis and generate a fresh one (makes a new API call)"
+              : "Generate a written analysis and fold it into the score"
+            : "Set ANTHROPIC_API_KEY to enable AI analysis"
+        }
+      >
+        {busy === "analyze"
+          ? "Analyzing…"
+          : hasAnalysis
+            ? "Regenerate AI analysis"
+            : "Generate AI analysis"}
+      </button>
 
       <select
         className="select"

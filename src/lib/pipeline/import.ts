@@ -149,6 +149,8 @@ export async function importToShopify(options: ImportOptions): Promise<ImportRes
           contentJson: toJson(generated.content),
           inputTokens: generated.inputTokens,
           outputTokens: generated.outputTokens,
+          cachedInputTokens: generated.cachedInputTokens,
+          estimatedCostUsd: generated.estimatedCostUsd,
         },
       });
       record("Listing content", "ok", "Generated brand copy, SEO fields and FAQ.");

@@ -1,9 +1,10 @@
 import Anthropic from "@anthropic-ai/sdk";
+import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
+import * as z from "zod/v4";
 import { createHash } from "node:crypto";
-import { z } from "zod";
 import { env, isConfigured } from "../env";
-import { createLogger } from "../logger";
-import { IntegrationNotConfiguredError, ProviderError } from "../errors";
+import { createLogger, describeError } from "../logger";
+import { AuthError, IntegrationNotConfiguredError, ProviderError, RateLimitError } from "../errors";
 import { withRetry } from "../http";
 
 const log = createLogger("ai");
@@ -22,7 +23,20 @@ const log = createLogger("ai");
  *    are clearly labelled as model estimates wherever they surface, and they
  *    feed only the `appeal` and `risk` components. Measured data — cost, stock,
  *    freight, trend — always comes from an API, never from the model.
+ *
+ * Responses are constrained with structured outputs rather than parsed out of
+ * prose. The model cannot return a shape the schema forbids, which removes an
+ * entire class of failure: a malformed reply used to cost a full retry, and a
+ * subtly malformed one could slip a missing field through as `undefined`.
+ *
+ * The schemas below use `zod/v4` because that is the API the SDK's
+ * `zodOutputFormat` helper accepts; the rest of the codebase stays on the zod
+ * v3 API, which the same installed package provides.
  */
+
+// ---------------------------------------------------------------------------
+// Client
+// ---------------------------------------------------------------------------
 
 let client: Anthropic | null = null;
 
@@ -31,6 +45,8 @@ function getClient(): Anthropic {
     throw new IntegrationNotConfiguredError("AI analysis", ["ANTHROPIC_API_KEY"]);
   }
   if (!client) {
+    // Retries are handled by withRetry, which understands this system's error
+    // taxonomy and shares backoff accounting with the other providers.
     client = new Anthropic({ apiKey: env().ANTHROPIC_API_KEY!, maxRetries: 0 });
   }
   return client;
@@ -40,8 +56,86 @@ export function aiConfigured(): boolean {
   return isConfigured("ai");
 }
 
+/** Reset the memoised client. Test-only. */
+export function resetAiClient(): void {
+  client = null;
+}
+
+/**
+ * Translate the SDK's typed errors into the shared taxonomy.
+ *
+ * This is what makes retry behave: `withRetry` only retries what `isRetryable`
+ * accepts, so without the mapping a 429 would be abandoned while a 400 would be
+ * retried three times over. The SDK exposes typed classes for exactly this —
+ * string-matching the message would break on any wording change.
+ */
+export function mapAnthropicError(err: unknown): Error {
+  if (err instanceof Anthropic.AuthenticationError) {
+    return new AuthError("Anthropic", "the API key was rejected — check ANTHROPIC_API_KEY");
+  }
+  if (err instanceof Anthropic.PermissionDeniedError) {
+    return new AuthError("Anthropic", "this API key is not permitted to use the requested model");
+  }
+  if (err instanceof Anthropic.RateLimitError) {
+    const header = err.headers?.get?.("retry-after");
+    const parsed = header ? Number(header) * 1000 : NaN;
+    return new RateLimitError("Anthropic", Number.isFinite(parsed) ? parsed : 20_000);
+  }
+  if (err instanceof Anthropic.NotFoundError) {
+    return new ProviderError("Anthropic", `model "${env().ANTHROPIC_MODEL}" was not found — check ANTHROPIC_MODEL`, {
+      httpStatus: 404,
+    });
+  }
+  if (err instanceof Anthropic.BadRequestError) {
+    // An over-long prompt or an unsupported parameter. Never retryable.
+    return new ProviderError("Anthropic", `request rejected: ${err.message}`, { httpStatus: 400 });
+  }
+  if (err instanceof Anthropic.APIConnectionError) {
+    return new ProviderError("Anthropic", "could not reach the API", { httpStatus: 503 });
+  }
+  if (err instanceof Anthropic.APIError) {
+    return new ProviderError("Anthropic", err.message, { httpStatus: err.status });
+  }
+  return err instanceof Error ? err : new Error(String(err));
+}
+
 // ---------------------------------------------------------------------------
-// Research analysis
+// Cost accounting
+// ---------------------------------------------------------------------------
+
+/**
+ * Per-million-token rates in USD, for estimating spend.
+ *
+ * Published prices change, so this is a labelled estimate rather than a billing
+ * source of truth, and it is overridable without a code change. An unknown
+ * model yields `undefined`, so the UI shows token counts alone rather than a
+ * fabricated dollar figure — the same rule the rest of the system follows.
+ */
+const MODEL_RATES: Record<string, { input: number; output: number }> = {
+  "claude-opus-5": { input: 5, output: 25 },
+  "claude-opus-4-8": { input: 5, output: 25 },
+  "claude-sonnet-5": { input: 2, output: 10 },
+  "claude-haiku-4-5": { input: 1, output: 5 },
+};
+
+export function estimateCostUsd(model: string, inputTokens = 0, outputTokens = 0): number | undefined {
+  // "input:output" in USD per million tokens, e.g. "5:25".
+  const override = process.env.ANTHROPIC_RATE_OVERRIDE;
+  if (override) {
+    const [i, o] = override.split(":").map(Number);
+    if (Number.isFinite(i) && Number.isFinite(o)) {
+      return (inputTokens / 1e6) * i + (outputTokens / 1e6) * o;
+    }
+  }
+
+  // Tolerate a dated snapshot id by falling back to its base model.
+  const rate = MODEL_RATES[model] ?? MODEL_RATES[model.replace(/-\d{8}$/, "")];
+  if (!rate) return undefined;
+  return (inputTokens / 1e6) * rate.input + (outputTokens / 1e6) * rate.output;
+}
+
+// ---------------------------------------------------------------------------
+// Schemas
 // ---------------------------------------------------------------------------
 
 export const researchAnalysisSchema = z.object({
@@ -54,20 +148,76 @@ export const researchAnalysisSchema = z.object({
   objections: z.array(z.string()),
   risks: z.array(z.string()),
   positioning: z.string(),
-  /** Model's qualitative 0-100 judgements, used by appeal and risk. */
+  /** The model's qualitative 0-100 judgements, feeding appeal and risk. */
   scores: z.object({
-    impulseBuy: z.number().min(0).max(100),
-    problemSolving: z.number().min(0).max(100),
-    differentiation: z.number().min(0).max(100),
-    seasonality: z.number().min(0).max(100),
-    marketSize: z.number().min(0).max(100),
-    repeatPurchase: z.number().min(0).max(100),
-    acquisitionDifficulty: z.number().min(0).max(100),
+    impulseBuy: z.number(),
+    problemSolving: z.number(),
+    differentiation: z.number(),
+    seasonality: z.number(),
+    marketSize: z.number(),
+    repeatPurchase: z.number(),
+    acquisitionDifficulty: z.number(),
   }),
   scoreRationale: z.string(),
 });
 
 export type ResearchAnalysis = z.infer<typeof researchAnalysisSchema>;
+
+export const listingContentSchema = z.object({
+  title: z.string(),
+  /** Short marketing paragraph opening the description. */
+  hook: z.string(),
+  benefits: z.array(z.object({ heading: z.string(), body: z.string() })),
+  features: z.array(z.string()),
+  specifications: z.array(z.object({ label: z.string(), value: z.string() })),
+  faq: z.array(z.object({ question: z.string(), answer: z.string() })),
+  seoTitle: z.string(),
+  seoDescription: z.string(),
+  tags: z.array(z.string()),
+  productType: z.string(),
+  collectionSuggestion: z.string(),
+  imagePrompts: z.array(z.object({ role: z.string(), prompt: z.string() })),
+});
+
+export type ListingContent = z.infer<typeof listingContentSchema>;
+
+/**
+ * Clamp the model's 0-100 judgements into range.
+ *
+ * Structured outputs guarantee a number, not a bounded one, and the scorer
+ * assumes 0-100. Clamping here stops a stray 120 from silently skewing the
+ * appeal component.
+ */
+export function clampAnalysisScores(analysis: ResearchAnalysis): ResearchAnalysis {
+  const clamp = (n: number) => Math.max(0, Math.min(100, Number.isFinite(n) ? n : 50));
+  return {
+    ...analysis,
+    scores: {
+      impulseBuy: clamp(analysis.scores.impulseBuy),
+      problemSolving: clamp(analysis.scores.problemSolving),
+      differentiation: clamp(analysis.scores.differentiation),
+      seasonality: clamp(analysis.scores.seasonality),
+      marketSize: clamp(analysis.scores.marketSize),
+      repeatPurchase: clamp(analysis.scores.repeatPurchase),
+      acquisitionDifficulty: clamp(analysis.scores.acquisitionDifficulty),
+    },
+  };
+}
+
+/** Trim generated copy to the limits Shopify enforces on its own fields. */
+export function clampListingLengths(content: ListingContent): ListingContent {
+  return {
+    ...content,
+    title: content.title.slice(0, 255),
+    seoTitle: content.seoTitle.slice(0, 70),
+    seoDescription: content.seoDescription.slice(0, 320),
+    tags: content.tags.slice(0, 250),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Fact sheet
+// ---------------------------------------------------------------------------
 
 export interface ProductFacts {
   title: string;
@@ -90,8 +240,8 @@ export interface ProductFacts {
   trendGrowthPercent?: number;
 }
 
-/** Render only the facts we actually have, marking the rest as unknown. */
-function factSheet(facts: ProductFacts): string {
+/** Render only the facts we actually have, naming the rest as unknown. */
+export function factSheet(facts: ProductFacts): string {
   const lines: Array<[string, unknown]> = [
     ["Product title (supplier's wording)", facts.title],
     ["Category", facts.category],
@@ -131,6 +281,10 @@ function factSheet(facts: ProductFacts): string {
   ].join("\n");
 }
 
+// ---------------------------------------------------------------------------
+// Prompts
+// ---------------------------------------------------------------------------
+
 const RESEARCH_SYSTEM = `You are a product research analyst for an ecommerce dropshipping operation.
 
 You assess whether a product is worth TESTING. You never predict that a product will sell — no one can, and claiming otherwise costs the operator money.
@@ -140,144 +294,10 @@ Rules you must follow:
 - Anything listed as NOT MEASURED is genuinely unknown. Say so plainly where it matters instead of filling the gap with a plausible-sounding number.
 - Never write testimonials, customer quotes, or any claim attributed to a real person.
 - Never assert health, medical, safety, or regulatory claims.
-- Be concrete and specific to THIS product. Generic marketing copy that would fit any product is useless.
+- Be concrete and specific to THIS product. Generic assessment that would fit any product is useless.
 - Be honest about weaknesses. A product with thin margins or a 25-day delivery window has real problems; name them.
 
-Your 0-100 judgements are estimates based on product characteristics, not measurements. Score them honestly, including low scores where deserved.
-
-Respond with a single JSON object and nothing else.`;
-
-function researchPrompt(facts: ProductFacts): string {
-  return `${factSheet(facts)}
-
-Assess this product as a dropshipping test candidate. Return JSON with exactly these keys:
-
-{
-  "summary": "2-3 sentences on what this product is and the opportunity, in plain language",
-  "targetCustomer": "who specifically would buy this, and what situation prompts the purchase",
-  "whyItCouldSell": "the concrete case for testing it, grounded in the facts above",
-  "whyNow": "why this moment is or is not favourable; say plainly if there is no timing signal in the data",
-  "marketingAngles": ["3-5 distinct angles, each specific to this product"],
-  "adConcepts": ["2-4 concrete ad ideas: what the viewer sees and what the hook is"],
-  "objections": ["3-5 reasons a shopper would hesitate"],
-  "risks": ["3-5 real operational or commercial risks for the seller"],
-  "positioning": "one sentence on how to position it against alternatives",
-  "scores": {
-    "impulseBuy": 0-100,
-    "problemSolving": 0-100,
-    "differentiation": 0-100,
-    "seasonality": 0-100,
-    "marketSize": 0-100,
-    "repeatPurchase": 0-100,
-    "acquisitionDifficulty": 0-100
-  },
-  "scoreRationale": "2-3 sentences justifying the numbers above"
-}`;
-}
-
-export interface AnalysisResult<T> {
-  content: T;
-  model: string;
-  promptHash: string;
-  inputTokens?: number;
-  outputTokens?: number;
-}
-
-/** Extract a JSON object from a model response that may wrap it in prose or fences. */
-function extractJson(text: string): unknown {
-  const trimmed = text.trim();
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/);
-  const candidate = fenced ? fenced[1] : trimmed;
-
-  try {
-    return JSON.parse(candidate);
-  } catch {
-    // Fall back to the outermost braces.
-    const start = candidate.indexOf("{");
-    const end = candidate.lastIndexOf("}");
-    if (start !== -1 && end > start) {
-      return JSON.parse(candidate.slice(start, end + 1));
-    }
-    throw new ProviderError("Anthropic", "the model response did not contain valid JSON");
-  }
-}
-
-async function callModel(system: string, prompt: string, maxTokens: number, onRequest?: () => void) {
-  const model = env().ANTHROPIC_MODEL;
-  const anthropic = getClient();
-
-  return withRetry(
-    "anthropic:messages",
-    async () => {
-      onRequest?.();
-      const response = await anthropic.messages.create({
-        model,
-        max_tokens: maxTokens,
-        system,
-        messages: [{ role: "user", content: prompt }],
-      });
-
-      const text = response.content
-        .filter((block): block is Anthropic.TextBlock => block.type === "text")
-        .map((block) => block.text)
-        .join("\n");
-
-      return {
-        text,
-        model: response.model,
-        inputTokens: response.usage.input_tokens,
-        outputTokens: response.usage.output_tokens,
-      };
-    },
-    { attempts: 3, baseDelayMs: 1_500 },
-  );
-}
-
-export async function analyseProduct(
-  facts: ProductFacts,
-  onRequest?: () => void,
-): Promise<AnalysisResult<ResearchAnalysis>> {
-  const prompt = researchPrompt(facts);
-  const promptHash = createHash("sha256").update(RESEARCH_SYSTEM + prompt).digest("hex").slice(0, 24);
-
-  const response = await callModel(RESEARCH_SYSTEM, prompt, 3000, onRequest);
-
-  const parsed = researchAnalysisSchema.safeParse(extractJson(response.text));
-  if (!parsed.success) {
-    log.warn("analysis did not match the expected shape", { issues: parsed.error.issues.length });
-    throw new ProviderError("Anthropic", "the analysis response did not match the expected schema");
-  }
-
-  return {
-    content: parsed.data,
-    model: response.model,
-    promptHash,
-    inputTokens: response.inputTokens,
-    outputTokens: response.outputTokens,
-  };
-}
-
-// ---------------------------------------------------------------------------
-// Listing generation
-// ---------------------------------------------------------------------------
-
-export const listingContentSchema = z.object({
-  title: z.string().min(3).max(255),
-  /** Short marketing paragraph opening the description. */
-  hook: z.string(),
-  benefits: z.array(z.object({ heading: z.string(), body: z.string() })),
-  features: z.array(z.string()),
-  specifications: z.array(z.object({ label: z.string(), value: z.string() })),
-  faq: z.array(z.object({ question: z.string(), answer: z.string() })),
-  seoTitle: z.string().max(70),
-  seoDescription: z.string().max(320),
-  tags: z.array(z.string()),
-  productType: z.string(),
-  collectionSuggestion: z.string(),
-  imagePrompts: z.array(z.object({ role: z.string(), prompt: z.string() })),
-});
-
-export type ListingContent = z.infer<typeof listingContentSchema>;
+Your 0-100 judgements are estimates from product characteristics, not measurements. Use the full range: a genuinely unremarkable product belongs in the 30s and 40s, not the 70s.`;
 
 const LISTING_SYSTEM = `You write product listings for a professional ecommerce brand.
 
@@ -294,7 +314,19 @@ Rules you must follow:
 
 Every FAQ answer must be answerable from the supplied facts. If a common question cannot be answered from them, omit it rather than inventing an answer.
 
-Respond with a single JSON object and nothing else.`;
+Keep the product title and the SEO title under 70 characters, and the SEO description under 160. Aim for 3-5 benefits, 4-8 features, and 3-5 FAQ entries. Include a specification only when the facts state it — an empty specifications list is the correct output when the facts state none.`;
+
+function researchPrompt(facts: ProductFacts): string {
+  return `${factSheet(facts)}
+
+Assess this product as a dropshipping test candidate.
+
+For "whyNow": if the facts contain no timing or trend signal, say so plainly rather than inventing seasonality.
+For "marketingAngles": 3-5 distinct angles, each specific to this product.
+For "adConcepts": 2-4 concrete ideas — what the viewer sees, and what the hook is.
+For "objections": 3-5 reasons a shopper would hesitate.
+For "risks": 3-5 real operational or commercial risks for the seller.`;
+}
 
 function listingPrompt(facts: ProductFacts, analysis?: ResearchAnalysis): string {
   return `${factSheet(facts)}
@@ -304,29 +336,125 @@ ${
     : ""
 }
 
-Write the listing. Return JSON with exactly these keys:
+Write the listing.
 
-{
-  "title": "a clean, specific product title — brand-appropriate, not keyword-stuffed, under 70 characters if possible",
-  "hook": "one short paragraph (2-3 sentences) opening the product description",
-  "benefits": [{"heading": "short benefit heading", "body": "1-2 sentences"}],
-  "features": ["concrete feature statements drawn only from the facts"],
-  "specifications": [{"label": "e.g. Material", "value": "only if stated in the facts"}],
-  "faq": [{"question": "...", "answer": "answerable from the facts alone"}],
-  "seoTitle": "under 70 characters",
-  "seoDescription": "under 160 characters, describes the product honestly",
-  "tags": ["6-12 lowercase tags"],
-  "productType": "a single product type, e.g. Kitchen Gadgets",
-  "collectionSuggestion": "a storefront collection this belongs in",
-  "imagePrompts": [
-    {"role": "hero", "prompt": "a text-to-image prompt for clean ecommerce photography of this exact product on a plain background"},
-    {"role": "detail", "prompt": "close-up detail shot prompt"},
-    {"role": "lifestyle", "prompt": "in-use lifestyle shot prompt — describe a setting and use, with no recognisable person's face"},
-    {"role": "feature", "prompt": "a prompt for an image highlighting a key feature"}
-  ]
+For "imagePrompts", supply text-to-image prompts for this exact product: a hero shot on a plain background, a close-up detail shot, an in-use lifestyle shot (describe a setting, with no recognisable person's face), and one highlighting a key feature.`;
 }
 
-Aim for 3-5 benefits, 4-8 features, and 3-5 FAQ entries. Include a specification only when the facts state it.`;
+// ---------------------------------------------------------------------------
+// Model invocation
+// ---------------------------------------------------------------------------
+
+export interface AnalysisResult<T> {
+  content: T;
+  model: string;
+  promptHash: string;
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedInputTokens?: number;
+  estimatedCostUsd?: number;
+}
+
+/** Stable identity for a (system, prompt) pair, used to avoid paying twice. */
+export function hashPrompt(system: string, prompt: string): string {
+  return createHash("sha256").update(`${system} ${prompt}`).digest("hex").slice(0, 24);
+}
+
+/**
+ * Run one structured request.
+ *
+ * Streaming is used because adaptive thinking plus a large `max_tokens` can run
+ * long enough for a non-streaming request to hit an HTTP timeout. The final
+ * message still carries `parsed_output`.
+ *
+ * The system prompt is marked cacheable: it is long, byte-identical across every
+ * product, and sits at the front of the request — exactly the prefix prompt
+ * caching exists for. Across a research run of many products that is the
+ * difference between paying for it once and paying for it every time.
+ */
+async function callStructured<T>(
+  system: string,
+  prompt: string,
+  format: ReturnType<typeof zodOutputFormat>,
+  maxTokens: number,
+  onRequest?: () => void,
+): Promise<AnalysisResult<T>> {
+  const model = env().ANTHROPIC_MODEL;
+  const anthropic = getClient();
+  const effort = process.env.ANTHROPIC_EFFORT;
+
+  return withRetry(
+    "anthropic:messages",
+    async () => {
+      onRequest?.();
+
+      try {
+        const stream = anthropic.messages.stream({
+          model,
+          max_tokens: maxTokens,
+          system: [{ type: "text", text: system, cache_control: { type: "ephemeral" } }],
+          messages: [{ role: "user", content: prompt }],
+          // Weighing a dozen interacting signals is reasoning work, so adaptive
+          // thinking earns its cost here.
+          thinking: { type: "adaptive" },
+          output_config: {
+            format,
+            ...(effort ? { effort: effort as "low" | "medium" | "high" | "xhigh" | "max" } : {}),
+          },
+        });
+
+        const message = await stream.finalMessage();
+
+        if (message.stop_reason === "refusal") {
+          throw new ProviderError("Anthropic", "the model declined to analyse this product", {
+            category: message.stop_details?.category ?? null,
+          });
+        }
+        if (message.stop_reason === "max_tokens") {
+          throw new ProviderError("Anthropic", "the response was cut off by the token limit");
+        }
+
+        const parsed = message.parsed_output as T | null | undefined;
+        if (parsed === null || parsed === undefined) {
+          throw new ProviderError("Anthropic", "the response did not match the requested schema");
+        }
+
+        const inputTokens = message.usage.input_tokens;
+        const outputTokens = message.usage.output_tokens;
+        const cachedInputTokens = message.usage.cache_read_input_tokens ?? undefined;
+
+        log.debug("model call complete", { model: message.model, inputTokens, outputTokens, cachedInputTokens });
+
+        return {
+          content: parsed,
+          model: message.model,
+          promptHash: hashPrompt(system, prompt),
+          inputTokens,
+          outputTokens,
+          cachedInputTokens,
+          estimatedCostUsd: estimateCostUsd(message.model, inputTokens, outputTokens),
+        };
+      } catch (err) {
+        // Map before rethrowing so withRetry sees the shared taxonomy.
+        throw mapAnthropicError(err);
+      }
+    },
+    { attempts: 3, baseDelayMs: 1_500 },
+  );
+}
+
+export async function analyseProduct(
+  facts: ProductFacts,
+  onRequest?: () => void,
+): Promise<AnalysisResult<ResearchAnalysis>> {
+  const result = await callStructured<ResearchAnalysis>(
+    RESEARCH_SYSTEM,
+    researchPrompt(facts),
+    zodOutputFormat(researchAnalysisSchema),
+    16_000,
+    onRequest,
+  );
+  return { ...result, content: clampAnalysisScores(result.content) };
 }
 
 export async function generateListing(
@@ -334,25 +462,53 @@ export async function generateListing(
   analysis?: ResearchAnalysis,
   onRequest?: () => void,
 ): Promise<AnalysisResult<ListingContent>> {
-  const prompt = listingPrompt(facts, analysis);
-  const promptHash = createHash("sha256").update(LISTING_SYSTEM + prompt).digest("hex").slice(0, 24);
+  const result = await callStructured<ListingContent>(
+    LISTING_SYSTEM,
+    listingPrompt(facts, analysis),
+    zodOutputFormat(listingContentSchema),
+    16_000,
+    onRequest,
+  );
+  return { ...result, content: clampListingLengths(result.content) };
+}
 
-  const response = await callModel(LISTING_SYSTEM, prompt, 4000, onRequest);
+/** Identity of the prompt a product's analysis would use, for cache reuse. */
+export function researchPromptHash(facts: ProductFacts): string {
+  return hashPrompt(RESEARCH_SYSTEM, researchPrompt(facts));
+}
 
-  const parsed = listingContentSchema.safeParse(extractJson(response.text));
-  if (!parsed.success) {
-    log.warn("listing content did not match the expected shape", { issues: parsed.error.issues.length });
-    throw new ProviderError("Anthropic", "the listing response did not match the expected schema");
+export function listingPromptHash(facts: ProductFacts, analysis?: ResearchAnalysis): string {
+  return hashPrompt(LISTING_SYSTEM, listingPrompt(facts, analysis));
+}
+
+/**
+ * Verify the key with a deliberately tiny call.
+ *
+ * The presence of ANTHROPIC_API_KEY says nothing about whether it is valid,
+ * funded, or permitted to use the configured model — which is the failure mode
+ * that actually wastes an operator's afternoon. This rules it out for a handful
+ * of tokens.
+ */
+export async function verifyAiCredentials(): Promise<{ ok: true; model: string } | { ok: false; reason: string }> {
+  if (!aiConfigured()) {
+    return { ok: false, reason: "ANTHROPIC_API_KEY is not set." };
   }
 
-  return {
-    content: parsed.data,
-    model: response.model,
-    promptHash,
-    inputTokens: response.inputTokens,
-    outputTokens: response.outputTokens,
-  };
+  try {
+    const message = await getClient().messages.create({
+      model: env().ANTHROPIC_MODEL,
+      max_tokens: 16,
+      messages: [{ role: "user", content: "Reply with the single word: ok" }],
+    });
+    return { ok: true, model: message.model };
+  } catch (err) {
+    return { ok: false, reason: describeError(mapAnthropicError(err)).message };
+  }
 }
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
 
 /**
  * Render generated listing content as the HTML body Shopify stores.
@@ -374,9 +530,7 @@ export function renderDescriptionHtml(content: ListingContent, shippingNote?: st
   }
 
   if (content.features.length) {
-    sections.push(
-      `<h3>Features</h3><ul>${content.features.map((f) => `<li>${esc(f)}</li>`).join("")}</ul>`,
-    );
+    sections.push(`<h3>Features</h3><ul>${content.features.map((f) => `<li>${esc(f)}</li>`).join("")}</ul>`);
   }
 
   if (content.specifications.length) {

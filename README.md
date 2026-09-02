@@ -191,6 +191,50 @@ row keeps old scores interpretable after the formula changes.
 
 ---
 
+## AI analysis
+
+The model is asked to **assess supplied facts, never to supply facts**. Measured
+data — cost, stock, freight, trend — always comes from an API. The model
+contributes only qualitative 0-100 judgements (impulse-buy, differentiation,
+acquisition difficulty), which feed the `appeal` and `risk` components and are
+labelled as model estimates everywhere they appear.
+
+Its prompts forbid inventing specifications, testimonials, review counts,
+certifications, delivery times, and health claims. A fact sheet accompanies every
+request listing what is **NOT MEASURED**, so the model can distinguish "unknown"
+from "unmentioned" rather than filling the gap with something plausible.
+
+**Structured outputs** constrain every response to a schema, so a malformed reply
+is impossible rather than merely unlikely — replacing a regex JSON parse that
+could quietly let a missing field through as `undefined`.
+
+Cost control, in order of impact:
+
+- **Threshold gating** — discovery only analyses candidates that clear a
+  provisional score (default 60). A product whose margin already fails is never
+  sent to the model.
+- **Prompt caching** — the system prompt is long, identical across every product,
+  and marked cacheable, so a research run pays for it once rather than per
+  product. Cache hits are reported in Settings.
+- **Prompt-hash reuse** — an identical set of facts reuses the stored analysis
+  instead of re-asking the same question. Regenerating is explicit and opt-in.
+- **Effort** — set `ANTHROPIC_EFFORT` (`low` … `max`) to trade thoroughness
+  against spend. Left unset, the model's default applies.
+
+Settings shows analyses run, tokens in and out, tokens served from cache, and an
+estimated cost. The estimate uses published per-token rates and is labelled as an
+estimate; for a model with no known rate it reports **Unpriced** rather than
+`$0.00`, and `ANTHROPIC_RATE_OVERRIDE` supplies a rate without a code change.
+
+**Generating analysis on demand.** Every product page has a *Generate AI analysis*
+button, which matters most when you add the key after discovery has already run —
+otherwise the existing catalog would stay permanently unanalysed. Generating an
+analysis re-scores the product using the inputs stored with its previous score, so
+the new score is directly comparable: the only thing that changed is the AI's
+contribution.
+
+---
+
 ## The import pipeline
 
 Ordering is load-bearing:

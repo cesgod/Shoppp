@@ -1,6 +1,7 @@
 import { integrationStatuses } from "@/lib/env";
 import { getAssumptions } from "@/lib/settings";
 import { AssumptionsForm } from "@/components/AssumptionsForm";
+import { getAiSpendSummary } from "@/lib/pipeline/analysis";
 import { WEIGHTS, COMPONENT_LABELS, COMPONENT_MEANING, type ComponentKey } from "@/lib/scoring/engine";
 
 export const dynamic = "force-dynamic";
@@ -14,7 +15,7 @@ export const dynamic = "force-dynamic";
  */
 export default async function SettingsPage() {
   const integrations = integrationStatuses();
-  const assumptions = await getAssumptions();
+  const [assumptions, aiSpend] = await Promise.all([getAssumptions(), getAiSpendSummary()]);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 20, maxWidth: 980 }}>
@@ -64,6 +65,40 @@ export default async function SettingsPage() {
         </div>
       </div>
 
+      <div className="card" style={{ padding: 18 }}>
+        <h2 style={{ margin: "0 0 3px", fontSize: 15, fontWeight: 650 }}>AI usage</h2>
+        <p className="muted" style={{ margin: "0 0 14px", fontSize: 12.5 }}>
+          Written analysis and listing copy. Numeric scoring never calls the model, so this is the whole of the
+          AI spend.
+        </p>
+
+        {aiSpend.analyses === 0 ? (
+          <p className="subtle" style={{ margin: 0, fontSize: 12.5 }}>
+            No analyses generated yet.
+          </p>
+        ) : (
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 14 }}>
+            <SpendStat label="Analyses" value={String(aiSpend.analyses)} />
+            <SpendStat label="Input tokens" value={aiSpend.inputTokens.toLocaleString()} />
+            <SpendStat label="Output tokens" value={aiSpend.outputTokens.toLocaleString()} />
+            <SpendStat
+              label="Served from cache"
+              value={aiSpend.cachedInputTokens.toLocaleString()}
+              hint="Input tokens billed at the reduced cache rate"
+            />
+            <SpendStat
+              label="Estimated cost"
+              value={aiSpend.estimatedCostUsd !== null ? `$${aiSpend.estimatedCostUsd.toFixed(2)}` : "Unpriced"}
+              hint={
+                aiSpend.estimatedCostUsd !== null
+                  ? `Estimate across ${aiSpend.pricedAnalyses} priced call(s), not a billing figure`
+                  : "No rate is known for the configured model — set ANTHROPIC_RATE_OVERRIDE to estimate"
+              }
+            />
+          </div>
+        )}
+      </div>
+
       <AssumptionsForm initial={assumptions} />
 
       <div className="card" style={{ padding: 18 }}>
@@ -110,6 +145,20 @@ export default async function SettingsPage() {
           </p>
         </div>
       </div>
+    </div>
+  );
+}
+
+function SpendStat({ label, value, hint }: { label: string; value: string; hint?: string }) {
+  return (
+    <div title={hint}>
+      <div className="eyebrow">{label}</div>
+      <div style={{ fontSize: 18, fontWeight: 700, marginTop: 2 }}>{value}</div>
+      {hint && (
+        <div className="subtle" style={{ fontSize: 10.5, marginTop: 1 }}>
+          {hint}
+        </div>
+      )}
     </div>
   );
 }

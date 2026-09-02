@@ -10,6 +10,7 @@ import { ProductCharts } from "@/components/ProductCharts";
 import { ProductActions } from "@/components/ProductActions";
 import { ProfitTable } from "@/components/ProfitTable";
 import { AiAnalysisPanel } from "@/components/AiAnalysisPanel";
+import { isConfigured } from "@/lib/env";
 import type { ResearchAnalysis } from "@/lib/ai/analyst";
 
 export const dynamic = "force-dynamic";
@@ -205,6 +206,8 @@ export default async function ProductPage({ params }: { params: Promise<{ id: st
                   : null
               }
               cjConnected={product.shopifyProduct?.cjConnected ?? false}
+              aiConfigured={isConfigured("ai")}
+              hasAnalysis={analysis !== null}
             />
           </div>
         </div>

@@ -45,7 +45,7 @@ export interface DiscoveryOutcome {
   scored: number;
   skipped: number;
   errors: string[];
-  stats: CallStats & { aiCalls: number; signalCalls: number };
+  stats: CallStats & { aiCalls: number; signalCalls: number; aiCostUsd: number };
   topProducts: Array<{ id: string; title: string; score: number }>;
 }
 
@@ -63,11 +63,12 @@ export async function runDiscovery(params: DiscoveryParams): Promise<DiscoveryOu
   const minReanalysisHours = params.minReanalysisHours ?? 20;
   const aiThreshold = params.aiThreshold ?? 60;
 
-  const stats: CallStats & { aiCalls: number; signalCalls: number } = {
+  const stats: CallStats & { aiCalls: number; signalCalls: number; aiCostUsd: number } = {
     apiCalls: 0,
     cacheHits: 0,
     aiCalls: 0,
     signalCalls: 0,
+    aiCostUsd: 0,
   };
   const errors: string[] = [];
 
@@ -141,6 +142,7 @@ export async function runDiscovery(params: DiscoveryParams): Promise<DiscoveryOu
         cjApiCalls: stats.apiCalls,
         signalApiCalls: stats.signalCalls,
         aiApiCalls: stats.aiCalls,
+        aiCostUsd: stats.aiCostUsd,
         cacheHits: stats.cacheHits,
         errorsJson: errors.length ? toJson(errors) : null,
         finishedAt: new Date(),
@@ -176,7 +178,7 @@ interface EvaluateArgs {
   fallbackTitle: string;
   discoveredVia: string;
   assumptions: Awaited<ReturnType<typeof getAssumptions>>;
-  stats: CallStats & { aiCalls: number; signalCalls: number };
+  stats: CallStats & { aiCalls: number; signalCalls: number; aiCostUsd: number };
   minReanalysisHours: number;
   aiThreshold: number;
   runId?: string;
@@ -308,7 +310,16 @@ export async function evaluateCandidate(args: EvaluateArgs): Promise<"new" | "re
   // --- 7. AI analysis, only for candidates that clear the bar ---------------
   // Gated on the provisional score so API spend goes to plausible products.
   let analysis: ResearchAnalysis | undefined;
-  let analysisMeta: { model: string; promptHash: string; inputTokens?: number; outputTokens?: number } | undefined;
+  let analysisMeta:
+    | {
+        model: string;
+        promptHash: string;
+        inputTokens?: number;
+        outputTokens?: number;
+        cachedInputTokens?: number;
+        estimatedCostUsd?: number;
+      }
+    | undefined;
 
   if (aiConfigured() && provisional.total >= args.aiThreshold) {
     try {
@@ -337,6 +348,7 @@ export async function evaluateCandidate(args: EvaluateArgs): Promise<"new" | "re
       );
       analysis = result.content;
       analysisMeta = result;
+      args.stats.aiCostUsd += result.estimatedCostUsd ?? 0;
     } catch (err) {
       log.warn("AI analysis failed", { cjProductId: args.cjProductId, ...describeError(err) });
     }
@@ -386,6 +398,8 @@ export async function evaluateCandidate(args: EvaluateArgs): Promise<"new" | "re
         contentJson: toJson(analysis),
         inputTokens: analysisMeta.inputTokens,
         outputTokens: analysisMeta.outputTokens,
+        cachedInputTokens: analysisMeta.cachedInputTokens,
+        estimatedCostUsd: analysisMeta.estimatedCostUsd,
       },
     });
   }

@@ -15,7 +15,7 @@ import { cj } from "../src/lib/cj/client";
 import { shopifyProducts } from "../src/lib/shopify/products";
 import { shopifyConfigured } from "../src/lib/shopify/client";
 import { activeProviders } from "../src/lib/signals/providers";
-import { aiConfigured } from "../src/lib/ai/analyst";
+import { aiConfigured, verifyAiCredentials } from "../src/lib/ai/analyst";
 import { prisma } from "../src/lib/db";
 
 const tick = (ok: boolean) => (ok ? "[32m✓[0m" : "[31m✕[0m");
@@ -96,7 +96,18 @@ async function main() {
     console.log(`  ${warn} No trend provider configured — demand and trend components will be excluded from scores`);
   }
 
-  console.log(`  ${aiConfigured() ? tick(true) : warn} AI analysis ${aiConfigured() ? "configured" : "skipped — written analysis and listing copy unavailable"}`);
+  if (aiConfigured()) {
+    // A present key says nothing about whether it is valid, funded, or
+    // permitted to use the configured model. Spend a few tokens to find out.
+    const ai = await verifyAiCredentials();
+    if (ai.ok) {
+      console.log(`  ${tick(true)} AI analysis — authenticated against ${ai.model}`);
+    } else {
+      console.log(`  ${tick(false)} AI analysis: ${ai.reason}`);
+    }
+  } else {
+    console.log(`  ${warn} AI analysis skipped — written analysis and listing copy unavailable`);
+  }
 
   console.log("\nDone.\n");
   await prisma.$disconnect();

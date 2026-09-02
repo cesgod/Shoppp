@@ -350,10 +350,16 @@ model AiAnalysis {
 
   inputTokens  Int?
   outputTokens Int?
+  /// Input tokens served from the prompt cache rather than charged in full.
+  cachedInputTokens Int?
+  /// Estimated spend in USD. Null when the model's rate is unknown — an
+  /// unpriced call reports no cost rather than a fabricated zero.
+  estimatedCostUsd Float?
 
   createdAt DateTime @default(now())
 
   @@index([productId, kind, createdAt])
+  @@index([promptHash])
 }
 
 // ---------------------------------------------------------------------------
@@ -484,6 +490,8 @@ model ResearchRun {
   signalApiCalls Int @default(0)
   aiApiCalls    Int @default(0)
   cacheHits     Int @default(0)
+  /// Estimated AI spend for this run, in USD.
+  aiCostUsd     Float @default(0)
 
   errorsJson String?
   logJson    String?
