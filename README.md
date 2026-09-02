@@ -88,9 +88,20 @@ scripts/                 doctor, run-discovery, run-sync
 npm install
 cp .env.example .env      # then fill in credentials
 npm run db:push           # create the database
+npm run db:seed           # optional: demo products, so the UI is not empty
 npm run doctor            # verify every integration with a real call
-npm run dev
+npm run dev               # http://localhost:3000
 ```
+
+**This is a private tool that runs on your own machine.** It is not a Shopify
+theme or app and does not appear inside your Shopify admin. It *talks to*
+Shopify: products it creates show up under Products in your store, as drafts.
+
+`npm run db:seed` inserts six demo products so the dashboard has something to
+show before CJ credentials work. They are titled `[DEMO]`, a banner marks them,
+and `npm run db:seed -- --clear` removes them. Their supplier facts are invented,
+but their scores are computed by the real engine — including a product capped at
+20 for zero stock and one whose demand was never measured.
 
 `npm run doctor` is the fastest way to find a configuration problem: it makes a
 live call per integration rather than only checking that a variable is set.
@@ -177,6 +188,15 @@ is pinned by tests in `src/lib/scoring/engine.test.ts`.
 Each score also stores **data coverage** — the share of total weight backed by
 real observations — surfaced as LOW/MEDIUM/HIGH confidence. A 90 built on two
 signals is visibly weaker than a 75 built on nine.
+
+Confidence weighs *which* components are missing, not just how much weight.
+Losing both demand signals costs only 25% of the weight, which by coverage alone
+would still read as high confidence — while in substance nothing is known about
+whether anyone wants the product. Worse, weight redistribution means such a
+product can outrank one with *measured but mediocre* demand, because it has
+nothing dragging it down. The score is right to work that way; the confidence
+label carries the caveat. A missing core component (demand, margin, or
+availability) therefore caps confidence regardless of coverage.
 
 ### Why a scoring model and not ML
 

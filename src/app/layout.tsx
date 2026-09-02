@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import "./globals.css";
 import { publicConfig } from "@/lib/env";
+import { countDemoProducts } from "@/lib/queries";
 
 export const metadata: Metadata = {
   title: "Product Intelligence",
@@ -15,8 +16,11 @@ const NAV = [
   { href: "/settings", label: "Settings" },
 ];
 
-export default function RootLayout({ children }: { children: React.ReactNode }) {
+export default async function RootLayout({ children }: { children: React.ReactNode }) {
   const config = publicConfig();
+  // Keyed to rows that actually exist, so the banner cannot claim demo mode
+  // while showing real data, or stay silent while showing seeded data.
+  const demoCount = await countDemoProducts();
   const missing = config.integrations.filter((i) => !i.configured);
 
   return (
@@ -93,7 +97,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
             </div>
           </header>
 
-          {config.usingFixtures && (
+          {demoCount > 0 && (
             <div
               style={{
                 background: "var(--warn-soft)",
@@ -104,7 +108,9 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
                 textAlign: "center",
               }}
             >
-              Fixture mode is on — provider responses are recorded samples, not live data.
+              Showing {demoCount} demo product{demoCount === 1 ? "" : "s"} — supplier facts are invented, though the
+              scores are computed by the real engine. Remove with{" "}
+              <span className="mono">npm run db:seed -- --clear</span>
             </div>
           )}
 

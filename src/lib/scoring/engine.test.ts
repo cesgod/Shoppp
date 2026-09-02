@@ -121,6 +121,39 @@ describe("scoreProduct", () => {
     expect(b.total).toBeGreaterThan(a.total);
   });
 
+  it("does not claim high confidence when demand was never measured", () => {
+    // Regression: coverage alone put this at exactly 0.75 and reported HIGH,
+    // even though both demand signals were absent — meaning there was no
+    // evidence at all that anyone wants the product. Weight redistribution
+    // also lets such a product outrank one with measured mediocre demand, so
+    // the confidence label is what has to carry the caveat.
+    const noDemandSignal = scoreProduct(
+      healthyInput({ searchInterest: undefined, trendGrowthPercent: undefined }),
+      assumptions,
+    );
+
+    expect(noDemandSignal.components.demand.value).toBeNull();
+    expect(noDemandSignal.confidence).not.toBe("HIGH");
+  });
+
+  it("drops to low confidence when two core components are unmeasured", () => {
+    // No demand and no supplier stock: nothing is known about either whether
+    // anyone wants it or whether it can be shipped.
+    const result = scoreProduct(
+      healthyInput({ searchInterest: undefined, trendGrowthPercent: undefined, totalInventory: undefined }),
+      assumptions,
+    );
+
+    expect(result.confidence).toBe("LOW");
+  });
+
+  it("still reports high confidence when only a peripheral component is missing", () => {
+    // Saturation carries little weight and little meaning on its own; losing
+    // it should not read the same as losing demand.
+    const result = scoreProduct(healthyInput({ competingListings: undefined }), assumptions);
+    expect(result.confidence).toBe("HIGH");
+  });
+
   it("grades confidence by how much evidence backs the score", () => {
     const rich = scoreProduct(
       healthyInput({ socialInterest: 60, categoryMomentum: 65, aiImpulseBuy: 80, aiAcquisitionDifficulty: 30 }),

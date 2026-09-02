@@ -348,3 +348,13 @@ export async function getProductDetail(id: string) {
     images: parseJson<string[]>(product.cjProduct?.imagesJson ?? null, []),
   };
 }
+
+/**
+ * How many demo products are present.
+ *
+ * Drives the demo banner. Counting rows rather than reading a flag means the
+ * banner cannot disagree with what is on screen.
+ */
+export async function countDemoProducts(): Promise<number> {
+  return prisma.product.count({ where: { discoveredVia: "demo-seed" } });
+}

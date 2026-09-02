@@ -63,12 +63,6 @@ const schema = z.object({
   JOB_SECRET: blankAsUndefined(z.string().min(1).optional()),
   LOG_LEVEL: withDefault(z.enum(["debug", "info", "warn", "error"]), "info"),
   NODE_ENV: withDefault(z.enum(["development", "test", "production"]), "development"),
-  /// Enables recorded-fixture responses for offline development. Explicitly
-  /// opt-in, never the default, and surfaced in the UI when active.
-  USE_FIXTURES: z
-    .string()
-    .optional()
-    .transform((v) => v === "true" || v === "1"),
 });
 
 export type Env = z.infer<typeof schema>;
@@ -160,7 +154,6 @@ export function publicConfig() {
       requires,
       impact,
     })),
-    usingFixtures: e.USE_FIXTURES === true,
     shopDomain: e.SHOPIFY_SHOP_DOMAIN ?? null,
   };
 }

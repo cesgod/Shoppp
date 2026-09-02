@@ -610,6 +610,36 @@ function applyGates(rawTotal: number, input: ScoringInput, assumptions: Economic
 // Entry point
 // ---------------------------------------------------------------------------
 
+/**
+ * Components whose absence matters more than their weight suggests.
+ *
+ * Coverage alone is a poor confidence signal: a product missing both demand
+ * signals loses only 25% of the weight, which by weight alone still reads as
+ * "high confidence" — while in substance we have no evidence at all that
+ * anyone wants the thing. Worse, weight redistribution means such a product
+ * can outrank one with *measured but mediocre* demand, because it has nothing
+ * to drag it down. The score is right to work that way; the confidence label
+ * is what has to carry the caveat.
+ *
+ * So a missing core component caps confidence regardless of coverage.
+ */
+const CORE_COMPONENTS: ComponentKey[] = ["demand", "margin", "availability"];
+
+export function gradeConfidence(
+  dataCoverage: number,
+  components: Record<ComponentKey, ComponentResult>,
+): ScoreResult["confidence"] {
+  const missingCore = CORE_COMPONENTS.filter((key) => components[key]?.value === null);
+
+  // No idea whether anyone wants it, what it earns, or whether it can ship.
+  if (missingCore.length >= 2) return "LOW";
+  if (missingCore.length === 1) return dataCoverage >= 0.6 ? "MEDIUM" : "LOW";
+
+  if (dataCoverage >= 0.85) return "HIGH";
+  if (dataCoverage >= 0.55) return "MEDIUM";
+  return "LOW";
+}
+
 export function scoreProduct(input: ScoringInput, assumptions: EconomicsAssumptions): ScoreResult {
   const keys = Object.keys(WEIGHTS) as ComponentKey[];
 
@@ -639,9 +669,9 @@ export function scoreProduct(input: ScoringInput, assumptions: EconomicsAssumpti
   // 3. Apply the hard gates.
   const { total, gates } = applyGates(rawTotal, input, assumptions);
 
-  // 4. Confidence reflects how much of the score rests on real observations.
-  const confidence: ScoreResult["confidence"] =
-    dataCoverage >= 0.75 ? "HIGH" : dataCoverage >= 0.45 ? "MEDIUM" : "LOW";
+  // 4. Confidence reflects how much of the score rests on real observations,
+  //    and — just as importantly — *which* observations are missing.
+  const confidence = gradeConfidence(dataCoverage, components);
 
   return {
     total: availableWeight === 0 ? 0 : Math.round(total * 10) / 10,
